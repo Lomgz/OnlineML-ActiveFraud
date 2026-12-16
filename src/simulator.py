@@ -21,19 +21,70 @@ class LabelEvent:
     y_pred_at_arrive: int = 0
 
 
+@dataclass(frozen=True)
+class PrecomputedSchedule:
+    """Deterministic label schedule generated once before running for a given label_seed."""
+
+    std_t_label: np.ndarray
+    std_y_obs: np.ndarray
+    fast_t_label: np.ndarray
+    fast_y_obs: np.ndarray
+
+
+def precompute_label_schedule(
+    times: np.ndarray,
+    y_true: np.ndarray,
+    confirm_window_sec: float = 21600.0,
+    min_fraud_delay_sec: float = 1800.0,
+    fast_track_delay_sec: float = 300.0,
+    unreported_fraud_rate: float = 0.05,
+    label_seed: int = 42,
+) -> PrecomputedSchedule:
+    """
+    Pre-generate standard and Fast-Track maturity times and observed labels once
+    prior to streaming so all strategies face identical schedule randomness for label_seed.
+    Legitimate transactions (y_true == 0) always mature deterministically at t + D.
+    """
+    t_arr = np.asarray(times, dtype=np.float64)
+    y_arr = np.asarray(y_true, dtype=np.int32)
+    n = len(y_arr)
+
+    d_std = float(confirm_window_sec)
+    d_min = float(min(min_fraud_delay_sec, confirm_window_sec))
+    d_fast = float(fast_track_delay_sec)
+    unrep = float(unreported_fraud_rate)
+
+    rng = np.random.default_rng(label_seed)
+    u_drop = rng.random(n)
+    u_delay = rng.uniform(d_min, d_std, size=n)
+
+    std_t_label = t_arr + d_std
+    std_y_obs = np.zeros(n, dtype=np.int32)
+
+    fraud_mask = y_arr == 1
+    unreported_fraud = fraud_mask & (u_drop < unrep)
+    reported_fraud = fraud_mask & (~unreported_fraud)
+
+    std_t_label[reported_fraud] = t_arr[reported_fraud] + u_delay[reported_fraud]
+    std_y_obs[reported_fraud] = 1
+    std_t_label[unreported_fraud] = t_arr[unreported_fraud] + d_std
+    std_y_obs[unreported_fraud] = 0
+
+    fast_t_label = t_arr + d_fast
+    fast_y_obs = y_arr.copy()
+
+    return PrecomputedSchedule(
+        std_t_label=std_t_label,
+        std_y_obs=std_y_obs,
+        fast_t_label=fast_t_label,
+        fast_y_obs=fast_y_obs,
+    )
+
+
 class DelayedLabelQueue:
     """
-    Event-driven min-heap simulating realistic delayed labels + Fast-Track verification.
-
-    - Standard channel:
-        * Legitimate (y_true=0): matures at t_arrive + confirm_window_sec with y_observed=0.
-        * Fraud (y_true=1):
-            - With prob `unreported_fraud_rate`: never reported -> matures at
-              t_arrive + confirm_window_sec with y_observed=0 (label noise).
-            - Otherwise: chargeback arrives in [min_fraud_delay_sec, confirm_window_sec]
-              with y_observed=1.
-    - Fast-Track channel (Active Learning triggered):
-        * Manual review reveals true label y_true after `fast_track_delay_sec`.
+    Causal event heap releasing matured labels when t_label <= t_current.
+    Uses precomputed schedule per tx_id when provided (no dynamic RNG draw in push).
     """
 
     def __init__(
@@ -42,6 +93,7 @@ class DelayedLabelQueue:
         min_fraud_delay_sec: float = 1800.0,
         fast_track_delay_sec: float = 300.0,
         unreported_fraud_rate: float = 0.05,
+        schedule: PrecomputedSchedule | None = None,
         seed: int = 42,
     ) -> None:
         if fast_track_delay_sec < 0 or confirm_window_sec <= 0:
@@ -50,6 +102,7 @@ class DelayedLabelQueue:
         self.min_fraud_delay_sec = float(min(min_fraud_delay_sec, confirm_window_sec))
         self.fast_track_delay_sec = float(fast_track_delay_sec)
         self.unreported_fraud_rate = float(unreported_fraud_rate)
+        self.schedule = schedule
         self._rng = np.random.default_rng(seed)
         self._heap: List[Tuple[float, int, LabelEvent]] = []
         self._seq = 0
@@ -65,11 +118,21 @@ class DelayedLabelQueue:
         y_pred_at_arrive: int = 0,
     ) -> float:
         y_true_int = int(y_true)
-        if is_fast_track:
-            t_label = float(t_arrive) + self.fast_track_delay_sec
-            y_observed = y_true_int
+        ft = bool(is_fast_track)
+
+        if self.schedule is not None and 0 <= int(tx_id) < len(self.schedule.std_t_label):
+            idx = int(tx_id)
+            if ft:
+                t_label = float(self.schedule.fast_t_label[idx])
+                y_observed = int(self.schedule.fast_y_obs[idx])
+            else:
+                t_label = float(self.schedule.std_t_label[idx])
+                y_observed = int(self.schedule.std_y_obs[idx])
         else:
-            if y_true_int == 1:
+            if ft:
+                t_label = float(t_arrive) + self.fast_track_delay_sec
+                y_observed = y_true_int
+            elif y_true_int == 1:
                 if self._rng.random() < self.unreported_fraud_rate:
                     t_label = float(t_arrive) + self.confirm_window_sec
                     y_observed = 0
@@ -91,7 +154,7 @@ class DelayedLabelQueue:
             x=x,
             y_observed=y_observed,
             y_true=y_true_int,
-            is_fast_track=bool(is_fast_track),
+            is_fast_track=ft,
             p_hat_at_arrive=float(p_hat_at_arrive),
             y_pred_at_arrive=int(y_pred_at_arrive),
         )
@@ -120,18 +183,18 @@ def row_to_feature_dict(row: Any, feature_cols: List[str]) -> Dict[str, float]:
     return {col: float(row[col]) for col in feature_cols}
 
 
+def prepare_stream_from_zero(df: pd.DataFrame) -> Tuple[pd.DataFrame, List[str]]:
+    """Sort stream chronologically and start directly from index 0."""
+    ordered = df.sort_values("Time", kind="mergesort").reset_index(drop=True)
+    feature_cols = get_feature_columns(ordered)
+    return ordered, feature_cols
+
+
 def prepare_temporal_split(
     df: pd.DataFrame,
     warmup_ratio: float = 0.5,
     confirm_window_sec: float = 21600.0,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, List[str]]:
-    """
-    Temporal split preserving strict Information Parity at t_split:
-    - warmup_matured: prefix rows whose label is guaranteed matured at t_split
-      (t_arrive + confirm_window_sec <= t_split).
-    - warmup_pending: prefix rows still in-flight at t_split (must enter DelayedLabelQueue).
-    - test_df: suffix rows streamed sequentially for evaluation.
-    """
     ordered = df.sort_values("Time", kind="mergesort").reset_index(drop=True)
     split_idx = int(len(ordered) * warmup_ratio)
     if split_idx <= 0 or split_idx >= len(ordered):
