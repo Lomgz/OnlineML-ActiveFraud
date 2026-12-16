@@ -11,13 +11,25 @@ from xgboost import XGBClassifier
 
 
 class OnlineFraudModel:
-    """Wrapper around river ARFClassifier with safe signature handling."""
+    """Wrapper around river ARFClassifier with configurable max_share_to_split."""
 
-    def __init__(self, n_models: int = 10, seed: int = 42) -> None:
-        self.model = ARFClassifier(n_models=n_models, seed=seed)
+    def __init__(
+        self,
+        n_models: int = 10,
+        max_share_to_split: float = 0.99,
+        seed: int = 42,
+    ) -> None:
+        self.max_share_to_split = float(max_share_to_split)
+        self.model = ARFClassifier(
+            n_models=n_models,
+            max_share_to_split=self.max_share_to_split,
+            seed=seed,
+        )
         sig = inspect.signature(self.model.learn_one)
         self.learn_one_params = tuple(sig.parameters.keys())
-        self.supports_sample_weight = "w" in self.learn_one_params or "sample_weight" in self.learn_one_params
+        self.supports_sample_weight = (
+            "w" in self.learn_one_params or "sample_weight" in self.learn_one_params
+        )
         self.n_updates = 0
 
     def predict_proba_one(self, x: Dict[str, float]) -> float:
@@ -79,9 +91,9 @@ class SemiSupervisedHST:
 class BatchXGBoostWrapper:
     """
     Unified XGBoost baseline supporting:
-      - 'static': fit once on matured warm-up, frozen forever.
-      - 'periodic': retrain at chunk boundaries using standard matured labels.
-      - 'periodic_al': retrain at chunk boundaries using standard + Fast-Track matured labels.
+      - 'static': fit once on matured history, frozen afterward.
+      - 'periodic': retrain at chunk boundaries using matured labels from paired stream.
+      - 'periodic_al': retrain at chunk boundaries using matured labels from AL stream.
     """
 
     VALID_MODES = {"static", "periodic", "periodic_al"}
